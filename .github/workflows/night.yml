@@ -2,27 +2,34 @@ name: night-chart
 on:
   workflow_dispatch:
   schedule:
-    - cron: "*/30 * * * *"
-permissions:
-  contents: write
+    - cron: "17 */3 * * *"
 concurrency:
   group: night-chart
   cancel-in-progress: false
+permissions:
+  contents: write
 jobs:
-  run:
+  watch:
     runs-on: ubuntu-latest
-    timeout-minutes: 340
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-      - run: pip install playwright requests
-      - run: playwright install --with-deps chromium
+          python-version: "3.12"
+      - run: pip install requests pillow playwright && playwright install --with-deps chromium
       - run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config user.name "night-robot"
+          git config user.email "actions@users.noreply.github.com"
       - run: python extract.py
         env:
           CHART_URL: ${{ secrets.CHART_URL }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          EXAM_URL: ${{ secrets.EXAM_URL }}
+          AUTH_STATE: ${{ secrets.AUTH_STATE }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: debug
+          path: debug
+          if-no-files-found: ignore

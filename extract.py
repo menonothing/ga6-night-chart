@@ -1,293 +1,245 @@
-import os, re, json, time, shutil, subprocess, requests
+"""GA6 night chart robot. Waits for the chart, reads the digit PNGs, publishes, submits."""
+import base64, io, json, os, re, subprocess, time
+from datetime import datetime, timezone
+import requests
+from PIL import Image
 from playwright.sync_api import sync_playwright
 
-URL = os.environ["CHART_URL"].strip()
-NTFY = os.environ.get("NTFY_TOPIC", "").strip()
-POLL = int(os.environ.get("POLL", "30"))
-CODE = re.compile(r"^D\d{2,3}$")
+# 5x7 pixel font used by the chart's tooltip pictures ('1' is 3 wide)
+FONT = {
+    "0": ".###. #...# #..## #.#.# ##..# #...# .###.",
+    "1": ".#. ##. .#. .#. .#. .#. ###",
+    "2": ".###. #...# ....# ...#. ..#.. .#... #####",
+    "3": "####. ....# ....# .###. ....# ....# ####.",
+    "4": "...#. ..##. .#.#. #..#. ##### ...#. ...#.",
+    "5": "##### #.... #.... ####. ....# ....# ####.",
+    "6": ".###. #.... #.... ####. #...# #...# .###.",
+    "7": "##### ....# ...#. ..#.. .#... .#... .#...",
+    "8": ".###. #...# #...# .###. #...# #...# .###.",
+    "9": ".###. #...# #...# .#### ....# ....# .###.",
+}
+FONT = {d: g.split() for d, g in FONT.items()}
 NEED = 12
-PREF = ("revenue", "value", "y", "amount", "sales")
+DATA_URI = re.compile(r"data:image/png;base64,([A-Za-z0-9+/=]+)")
+CODE = re.compile(r"\bD\d{2,3}\b")
+SELECTOR = ("svg circle, svg rect, svg path, svg g[tabindex], [data-code], [data-date], "
+            "[aria-label], [tabindex], [class*=point], [class*=dot], [class*=bar]")
 
 
-def clean(s):
-    s = re.sub(r"\?\S*", "?...", str(s))
-    return re.sub(r"[\w.+-]+(@|%40)[\w.-]+", "EMAIL", s)
+def runs(flags):
+    out, start = [], None
+    for i, f in enumerate(list(flags) + [False]):
+        if f and start is None:
+            start = i
+        elif not f and start is not None:
+            out.append((start, i))
+            start = None
+    return out
 
 
-def notify(msg):
-    if NTFY:
-        try:
-            requests.post("https://ntfy.sh/" + NTFY, data=msg.encode(), timeout=10)
-        except Exception:
-            pass
-
-
-def tonum(v):
-    if isinstance(v, bool):
+def read_digits(png):
+    """Return the whole number written in a PNG (bytes), or None if unsure."""
+    try:
+        im = Image.open(io.BytesIO(png)).convert("RGBA")
+    except Exception:
         return None
-    if isinstance(v, (int, float)):
-        return int(round(v))
-    if isinstance(v, str):
-        try:
-            return int(round(float(re.sub(r"[^\d.\-]", "", v))))
-        except ValueError:
+    white = Image.new("RGBA", im.size, "white")
+    g = Image.alpha_composite(white, im).convert("L")
+    w, h = g.size
+    hist = g.histogram()
+    bg = hist.index(max(hist))
+    ink = g.point(lambda v: 255 if abs(v - bg) > 80 else 0)
+    box = ink.getbbox()
+    if not box:
+        return None
+    ink = ink.crop(box)
+    w, h = ink.size
+    px = ink.load()
+    out = ""
+    for x0, x1 in runs(any(px[x, y] for y in range(h)) for x in range(w)):
+        part = ink.crop((x0, 0, x1, h))
+        b = part.getbbox()
+        if b[3] - b[1] < 0.7 * h:  # commas and dots are short
+            continue
+        cols = 3 if (x1 - x0) / h < 0.55 else 5
+        small = part.resize((cols, 7), Image.BOX)
+        cells = [small.getpixel((c, r)) > 127 for r in range(7) for c in range(cols)]
+        scores = sorted(
+            (sum(a != (b == "#") for a, b in zip(cells, "".join(rows))), d)
+            for d, rows in FONT.items() if len(rows[0]) == cols)
+        if scores and scores[0][0] <= 3:
+            out += scores[0][1]
+        elif out:  # an unreadable symbol after the first digit: do not guess
             return None
-    return None
+    return int(out) if 3 <= len(out) <= 7 else None
 
 
-def isnum(v):
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
+def from_source(text):
+    """Method 1: pair each embedded picture with the date code written next to it."""
+    text = text.replace("\\/", "/")
+    parts = DATA_URI.split(text)  # [text, b64, text, b64, ..., text]
+    best = {}
+    for side in (-1, 1):  # code written before the picture, or after it
+        found = {}
+        for i in range(1, len(parts), 2):
+            codes = CODE.findall(parts[i + side])
+            if not codes:
+                continue
+            value = read_digits(base64.b64decode(parts[i]))
+            if value is not None:
+                found[codes[-1] if side == -1 else codes[0]] = value
+        if len(found) > len(best):
+            best = found
+    return best
 
 
-def walk(o):
-    """Search parsed JSON for date-code values and an assignment id."""
-    vals, aid = None, None
-    stack = [o]
-    while stack:
-        x = stack.pop()
-        if isinstance(x, dict):
-            if aid is None:
-                for k in ("assignment", "assignment_id", "assignmentId", "id"):
-                    v = x.get(k)
-                    if isinstance(v, str) and v and not CODE.match(v):
-                        aid = v
-                        break
-            if not vals:
-                good = {k: tonum(v) for k, v in x.items() if CODE.match(k)}
-                good = {k: v for k, v in good.items() if v is not None}
-                if len(good) >= NEED:
-                    vals = good
-            lists = {k: v for k, v in x.items() if isinstance(v, list) and len(v) >= NEED}
-            labs = [k for k, v in lists.items() if all(isinstance(i, str) and CODE.match(i) for i in v)]
-            if labs and not vals:
-                L = lists[labs[0]]
-                for k, v in lists.items():
-                    if k != labs[0] and len(v) == len(L) and all(isnum(i) for i in v):
-                        vals = {a: int(round(b)) for a, b in zip(L, v)}
-                        break
-                if not vals and isinstance(x.get("datasets"), list):
-                    for ds in x["datasets"]:
-                        d = ds.get("data") if isinstance(ds, dict) else None
-                        if isinstance(d, list) and len(d) == len(L) and all(isnum(i) for i in d):
-                            vals = {a: int(round(b)) for a, b in zip(L, d)}
-                            break
-            stack.extend(x.values())
-        elif isinstance(x, list):
-            if len(x) >= NEED and all(isinstance(i, dict) for i in x) and not vals:
-                got = {}
-                for i in x:
-                    lab = next((v for v in i.values() if isinstance(v, str) and CODE.match(v)), None)
-                    if not lab:
-                        continue
-                    num = next((i[k] for k in PREF if isnum(i.get(k))), None)
-                    if num is None:
-                        nums = [v for v in i.values() if isnum(v)]
-                        num = nums[-1] if nums else None
-                    if num is not None:
-                        got[lab] = int(round(num))
-                if len(got) >= NEED:
-                    vals = got
-            stack.extend(x)
-    return vals, aid
-
-
-def shape(o, d=0):
-    if isinstance(o, dict):
-        return {k: shape(v, d + 1) for k, v in list(o.items())[:25]} if d < 5 else "{..}"
-    if isinstance(o, list):
-        return [len(o), shape(o[0], d + 1)] if o and d < 5 else [len(o)]
-    if isinstance(o, str):
-        return "str:" + clean(o[:60])
-    return type(o).__name__
-
-
-def find_id_text(text):
-    for pat in (r"assignment(?:\s*(?:id|code|number))?\s*[:#=\-]?\s*([A-Za-z0-9][A-Za-z0-9_\-]{3,})",
-                r"\bID\s*[:#=]\s*([A-Za-z0-9][A-Za-z0-9_\-]{3,})"):
-        m = re.search(pat, text, re.I)
-        if m:
-            return m.group(1)
-    return None
-
-
-GRAB = """() => {
-  try { if (window.Chart && Chart.instances) { const c = Object.values(Chart.instances)[0];
-    if (c) return {labels:c.data.labels, values:c.data.datasets[0].data}; } } catch(e){}
-  try { if (window.Highcharts) { const s = Highcharts.charts.filter(Boolean)[0].series[0];
-    return {labels:s.data.map(p=>p.name||p.category||p.x), values:s.data.map(p=>p.y)}; } } catch(e){}
-  try { const el = document.querySelector('.js-plotly-plot');
-    if (el && el.data) return {labels:el.data[0].x, values:el.data[0].y}; } catch(e){}
-  try { if (window.echarts) { const el = document.querySelector('[_echarts_instance_]');
-    const o = echarts.getInstanceByDom(el).getOption();
-    return {labels:o.xAxis[0].data, values:o.series[0].data}; } } catch(e){}
-  return null;
-}"""
-
-TIP = """() => [...document.querySelectorAll('[class*=tooltip],[class*=Tooltip],[role=tooltip],[id*=tooltip]')]
-  .map(e => e.innerText || e.textContent).join(' ')"""
-
-SEL = ("svg circle, svg rect, svg path[class*=point], svg path[class*=dot], "
-       "[class*=point], [class*=dot], [class*=bar], [data-code], [data-date], [data-value]")
-
-
-def hover_scan(page):
-    got = {}
-    for el in page.query_selector_all(SEL)[:400]:
+def from_hover(page):
+    """Method 2: act like a person. Hover each point and photograph the tooltip picture."""
+    found = {}
+    for el in page.query_selector_all(SELECTOR)[:300]:
         try:
-            el.hover(timeout=1500)
-            page.wait_for_timeout(120)
-            t = page.evaluate(TIP) or ""
-            t += " " + (el.get_attribute("aria-label") or "")
-            t += " " + (el.evaluate("e => (e.querySelector('title')||{}).textContent || ''") or "")
-            m = re.search(r"\b(D\d{2,3})\b", t)
-            if m:
-                rest = t.replace(m.group(1), " ")
-                n = re.search(r"-?\d[\d,]*(?:\.\d+)?", rest)
-                if n:
-                    got[m.group(1)] = int(round(float(n.group(0).replace(",", ""))))
+            el.hover(timeout=800)
+            page.wait_for_timeout(150)
+            label = el.evaluate("e => [...e.attributes].map(a => a.value).join(' ') + ' ' + e.textContent")
+            tips = page.query_selector_all("[class*=tooltip i], [role=tooltip], [id*=tooltip i]")
+            tip_text = " ".join(t.inner_text() for t in tips if t.is_visible())
+            codes = set(CODE.findall(tip_text)) or set(CODE.findall(label))
+            if len(codes) != 1:
+                continue
+            for img in page.query_selector_all("img, canvas"):
+                if img.is_visible():
+                    value = read_digits(img.screenshot(timeout=800))
+                    if value is not None:
+                        found[codes.pop()] = value
+                        break
         except Exception:
             pass
-    return got
+        if len(found) >= NEED:
+            break
+    return found
 
 
-def render(url, state):
-    vals, aid = None, None
+def scrub(s):
+    s = re.sub(r"[\w.+-]+(@|%40)[\w.-]+", "EMAIL", s)
+    return re.sub(r"quizSign=[^\"'&\s]+", "quizSign=X", s)
+
+
+def read_chart(url):
     with sync_playwright() as p:
-        b = p.chromium.launch()
-        page = b.new_page()
+        browser = p.chromium.launch()
+        page = browser.new_page(viewport={"width": 1400, "height": 1000})
         bodies = []
 
-        def on_resp(r):
+        def keep(r):
             try:
-                if "json" in (r.headers.get("content-type") or ""):
+                if any(t in r.headers.get("content-type", "") for t in ("json", "javascript", "html")):
                     bodies.append(r.text())
             except Exception:
                 pass
 
-        page.on("response", on_resp)
+        page.on("response", keep)
         page.goto(url, wait_until="networkidle", timeout=60000)
         page.wait_for_timeout(3000)
+        html = page.content()
+        everything = " ".join([html] + bodies)
+        values = from_source(html)
+        if len(values) < NEED:
+            values = max(values, from_source(everything), key=len)
+        if len(values) < NEED:
+            values = max(values, from_hover(page), key=len)
         text = page.inner_text("body")
-        for body in bodies:
-            try:
-                v, a = walk(json.loads(body))
-            except Exception:
-                continue
-            vals = vals or v
-            aid = aid or a
-        if not vals:
-            d = page.evaluate(GRAB)
-            if d and d.get("labels"):
-                vals = {str(l): tonum(v if not isinstance(v, (dict, list)) else (v.get("y") if isinstance(v, dict) else v[-1])) for l, v in zip(d["labels"], d["values"])}
-        if not vals or len(vals) < NEED:
-            h = hover_scan(page)
-            if len(h) >= NEED:
-                vals = h
-        if not vals or len(vals) < NEED:
-            pairs = re.findall(r"\b(D\d{2,3})\b\D{0,10}?\$?\s?(-?\d[\d,]*(?:\.\d+)?)", text)
-            if len(pairs) >= NEED:
-                vals = {k: int(round(float(v.replace(",", "")))) for k, v in pairs}
-        aid = aid or find_id_text(text)
-        if not state.get("recon"):
-            state["recon"] = True
-            info = page.evaluate("""() => ({
-              svg: document.querySelectorAll('svg').length, canvas: document.querySelectorAll('canvas').length,
-              circle: document.querySelectorAll('svg circle').length, rect: document.querySelectorAll('svg rect').length,
-              path: document.querySelectorAll('svg path').length,
-              libs: ['Chart','Highcharts','Plotly','echarts','d3','Vega','vegaEmbed'].filter(k => window[k]),
-              scripts: [...document.scripts].map(s => s.src).filter(Boolean).slice(0, 8)})""")
-            print("RECON page:", clean(json.dumps(info)), flush=True)
-            print("RECON title:", clean(page.title()), flush=True)
-            print("RECON text:", clean(text[:500].replace("\n", " | ")), flush=True)
-        b.close()
-    return vals, aid
+        m = (re.search(r"assignment\W{0,20}(?:id\W{0,10})?\b([0-9a-f]{24})\b", text + " " + everything, re.I)
+             or re.search(r"\b([0-9a-f]{24})\b", text))
+        if len(values) < NEED:  # keep evidence so the script can be fixed
+            os.makedirs("debug", exist_ok=True)
+            open("debug/page.html", "w").write(scrub(html))
+            page.screenshot(path="debug/page.png", full_page=True)
+        browser.close()
+    return values, m.group(1) if m else None
 
 
-def attempt(r, state):
-    ctype = r.headers.get("content-type", "")
-    sig = (r.status_code, ctype, len(r.text))
-    j = None
-    if "json" in ctype:
+def notify(msg):
+    topic = os.environ.get("NTFY_TOPIC", "").strip()
+    print(msg, flush=True)
+    if topic:
         try:
-            j = r.json()
+            requests.post("https://ntfy.sh/" + topic, data=msg.encode(), timeout=10)
         except Exception:
             pass
-    if sig != state.get("sig"):
-        state["sig"] = sig
-        print("OPEN response:", r.status_code, ctype, len(r.text), flush=True)
-        print("RECON shape:", json.dumps(shape(j))[:1500] if j is not None else clean(r.text[:400].replace("\n", " ")), flush=True)
-    vals, aid = (None, None)
-    if j is not None:
-        vals, aid = walk(j)
-    if (not vals or len(vals) < NEED) and "html" in ctype:
-        v2, a2 = render(URL, state)
-        vals, aid = v2 or vals, aid or a2
-    if (not vals or len(vals) < NEED) and j is not None:
-        urls = []
-
-        def collect(o):
-            if isinstance(o, dict):
-                [collect(v) for v in o.values()]
-            elif isinstance(o, list):
-                [collect(v) for v in o]
-            elif isinstance(o, str) and re.match(r"(https?://|/)[^\s]{3,500}$", o):
-                urls.append(o)
-
-        collect(j)
-        for u in urls[:3]:
-            if u.startswith("/"):
-                u = re.match(r"https?://[^/]+", URL).group(0) + u
-            try:
-                v2, a2 = render(u, state)
-            except Exception as e:
-                print("render error", type(e).__name__, flush=True)
-                continue
-            vals, aid = v2 or vals, aid or a2
-            if vals and len(vals) >= NEED:
-                break
-    return vals, aid
 
 
-def publish(aid, vals):
-    json.dump({"assignment": aid, "values": vals}, open("report.json", "w"))
-    shutil.copy(__file__, "extract.txt")
-    if not os.path.exists("README.md"):
-        open("README.md", "w").write("Script that reads chart revenue and publishes report.json. See extract.txt.\n")
-    sh = lambda *a: subprocess.run(a, check=True)
-    sh("git", "add", "report.json", "README.md", "extract.txt")
-    sh("git", "commit", "--allow-empty", "-m", "chart report")
-    sh("git", "pull", "--rebase")
-    sh("git", "push")
-    sha = subprocess.check_output(["git", "rev-parse", "HEAD"]).decode().strip()
-    link = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/blob/{sha}/report.json"
-    print("PERMALINK", link, flush=True)
-    open(os.environ.get("GITHUB_STEP_SUMMARY", os.devnull), "a").write(link + "\n")
-    return link
+def publish(aid, values):
+    stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    values = dict(sorted(values.items()))
+    json.dump({"assignment": aid, "values": values}, open("report.json", "w"), indent=2)
+    script = open(os.path.abspath(__file__)).read()
+    open("extract.txt", "w").write(f"# Run at {stamp}. Needs: pip install requests pillow playwright\n{script}")
+    open("README.md", "w").write(
+        f"# GA6 chart report\n\nRead at {stamp}. report.json holds the values; extract.txt holds the script.\n"
+        "The script decodes the digit pictures in the chart tooltips.\n")
+
+    def git(*a):
+        subprocess.run(["git", *a], check=True)
+
+    git("add", "report.json", "README.md", "extract.txt")
+    git("commit", "-m", "chart report")
+    git("pull", "--rebase")
+    git("push")
+    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    return f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/blob/{sha}/report.json"
 
 
-state = {}
-announced = False
-while True:
-    try:
-        r = requests.get(URL, timeout=30)
-        if r.status_code == 404 or (r.status_code >= 400 and "No chart" in r.text):
-            print("closed", flush=True)
-            time.sleep(POLL)
-            continue
-        if r.status_code in (401, 403):
-            print("LINK REJECTED", r.status_code, flush=True)
-            notify("GA6 chart link rejected (expired?)")
-            time.sleep(300)
-            continue
-        if not announced:
-            announced = True
-            notify("GA6 chart is OPEN. Robot is working on it.")
-        vals, aid = attempt(r, state)
-        if vals and aid and len(vals) >= NEED:
-            link = publish(aid, vals)
-            notify("Report pushed. Submit this on GA6: " + link)
-            break
-        print("open but not extracted: values=%d id=%s" % (len(vals or {}), "yes" if aid else "NO"), flush=True)
-    except Exception as e:
-        print("error", type(e).__name__, flush=True)
-    time.sleep(POLL)
+def submit(link):
+    """Type the link into GA6 using your saved sign-in."""
+    exam, auth = os.environ.get("EXAM_URL", "").strip(), os.environ.get("AUTH_STATE", "").strip()
+    if not (exam and auth):
+        return False
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        context = browser.new_context(storage_state=json.loads(base64.b64decode(auth)))
+        page = context.new_page()
+        page.goto(exam, wait_until="networkidle", timeout=90000)
+        heading = page.get_by_text("GitHub report permalink").first
+        heading.wait_for(timeout=60000)
+        heading.locator("xpath=following::input[1]").fill(link)
+        heading.locator("xpath=following::button[contains(., 'Submit and grade')][1]").click()
+        page.wait_for_timeout(20000)
+        result = heading.locator("xpath=ancestor::*[3]").inner_text()
+        print("GA6 says:", scrub(result[-600:]), flush=True)
+        browser.close()
+    return True
+
+
+def main():
+    url = os.environ["CHART_URL"].strip()
+    stop_at = time.time() + 60 * int(os.environ.get("MAX_MINUTES", "330"))
+    partial_tries = 0
+    last_status = None
+    while time.time() < stop_at:
+        try:
+            r = requests.get(url, timeout=30)
+            if r.status_code != last_status:
+                last_status = r.status_code
+                print("chart link status:", r.status_code, flush=True)
+                if r.status_code in (401, 403):
+                    notify("Chart link rejected. Copy a fresh one from GA6 into CHART_URL.")
+            if r.status_code == 200:
+                values, aid = read_chart(url)
+                print(f"read {len(values)}/12 values, id={'yes' if aid else 'NO'}", flush=True)
+                partial_tries += 1 if values else 0
+                if aid and (len(values) >= NEED or (partial_tries >= 3 and len(values) >= 6)):
+                    link = publish(aid, values)
+                    notify("Report published: " + link)
+                    try:
+                        notify("Submitted to GA6. Check your score." if submit(link)
+                               else "Auto-submit not set up. Submit this link NOW: " + link)
+                    except Exception as e:
+                        notify(f"Auto-submit failed ({type(e).__name__}). Submit NOW: {link}")
+                    return
+        except Exception as e:
+            print("error:", type(e).__name__, flush=True)
+        time.sleep(30)
+
+
+if __name__ == "__main__":
+    main()
