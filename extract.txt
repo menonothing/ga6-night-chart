@@ -1,4 +1,4 @@
-# Run at 2026-12-17T22:00:21+00:00. Needs: pip install requests pillow playwright
+# Run at 2026-12-18T21:16:14+00:00. Needs: pip install requests pillow playwright
 """GA6 night chart robot. Waits for the chart, reads the digit PNGs, publishes, submits."""
 import base64, io, json, os, re, subprocess, time
 from datetime import datetime, timezone
